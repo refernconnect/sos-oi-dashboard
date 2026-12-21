@@ -211,6 +211,8 @@ class KiteChain:
                                 "data": [by_strike[k] for k in sorted(by_strike)]}}
         except Exception as e:
             self.last_error = "kite: " + str(e)[:200]
+            if "403" in str(e) or "401" in str(e):
+                self.token = None          # refused token: fetch a fresh one from sos-kite next cycle
             return None
 
 
