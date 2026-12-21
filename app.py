@@ -1,7 +1,12 @@
 """
-SOS OI DASHBOARD — NSE Option Chain for NIFTY / BANKNIFTY
-No API key needed. Fetches public NSE data.
-Deploy to Railway Hobby plan.
+SOS OI DASHBOARD — option chain for NIFTY / BANKNIFTY
+v2 (21 Dec 2026, IST): NIFTY and BANKNIFTY are read from Kite (Zerodha) every 3 min,
+using the daily access token shared by sos-kite (/token). NSE blocks this server, so the
+old NSE fetch returned empty for every symbol. Other symbols still try NSE.
+Needs two variables on this Railway service:
+  SOS_KITE_URL         = public address of sos-kite, e.g. https://xxxx.up.railway.app
+  TOKEN_SHARE_SECRET   = same value as on sos-kite
+New route /api/walls: compact NIFTY walls for the TradingView overlay (CORS open for TradingView).
 """
 
 import os
@@ -86,6 +91,133 @@ class NSEFetcher:
 
 
 nse = NSEFetcher()
+
+
+# ─── KITE OPTION CHAIN (v2) ───
+class KiteChain:
+    """Builds an NSE-shaped option chain from Kite quotes, so process_chain() is reused unchanged."""
+
+    API = "https://api.kite.trade"
+    UNDERLYINGS = {
+        "NIFTY":     {"spot": "NSE:NIFTY 50",   "step": 50},
+        "BANKNIFTY": {"spot": "NSE:NIFTY BANK", "step": 100},
+    }
+    STRIKES_EACH_SIDE = 20   # quote ATM +/- 20 strikes (82 instruments, one call)
+
+    def __init__(self):
+        self.base = os.getenv("SOS_KITE_URL", "").rstrip("/")
+        self.secret = os.getenv("TOKEN_SHARE_SECRET", "")
+        self.token = None
+        self.api_key = None
+        self.token_time = 0
+        self.instr = None          # list of option rows from the NFO dump
+        self.instr_day = None
+        self.oi_base = {}          # (day, tradingsymbol) -> first OI seen today
+        self.last_error = None
+
+    def enabled(self):
+        return bool(self.base and self.secret)
+
+    def _auth(self):
+        now = time.time()
+        if self.token and now - self.token_time < 600:
+            return True
+        r = requests.get(self.base + "/token", headers={"X-Token-Secret": self.secret}, timeout=10)
+        j = r.json() if r.status_code == 200 else {}
+        if not j.get("token"):
+            self.last_error = "no Kite token from sos-kite: " + str(j.get("error") or r.status_code)
+            self.token = None
+            return False
+        self.token, self.api_key, self.token_time = j["token"], j["api_key"], now
+        return True
+
+    def _hdr(self):
+        return {"X-Kite-Version": "3", "Authorization": "token %s:%s" % (self.api_key, self.token)}
+
+    def _instruments(self):
+        today = datetime.now(IST).date()
+        if self.instr is not None and self.instr_day == today:
+            return self.instr
+        r = requests.get(self.API + "/instruments/NFO", headers=self._hdr(), timeout=30)
+        r.raise_for_status()
+        rows = []
+        lines = r.text.splitlines()
+        head = lines[0].split(",")
+        ix = {k: i for i, k in enumerate(head)}
+        for ln in lines[1:]:
+            c = ln.split(",")
+            if len(c) != len(head):
+                continue
+            if c[ix["instrument_type"]] not in ("CE", "PE") or c[ix["name"]].strip('"') not in self.UNDERLYINGS:
+                continue
+            rows.append({
+                "sym": c[ix["tradingsymbol"]], "name": c[ix["name"]].strip('"'),
+                "type": c[ix["instrument_type"]], "strike": float(c[ix["strike"]]),
+                "expiry": c[ix["expiry"]],
+            })
+        self.instr, self.instr_day = rows, today
+        return rows
+
+    def _quote(self, keys):
+        out = {}
+        for i in range(0, len(keys), 450):
+            part = keys[i:i + 450]
+            r = requests.get(self.API + "/quote", params=[("i", k) for k in part], headers=self._hdr(), timeout=15)
+            r.raise_for_status()
+            out.update(r.json().get("data", {}))
+        return out
+
+    def fetch(self, symbol):
+        """Return an NSE-shaped dict {'records': {...}} or None."""
+        if symbol not in self.UNDERLYINGS or not self.enabled():
+            return None
+        try:
+            if not self._auth():
+                return None
+            cfg = self.UNDERLYINGS[symbol]
+            spot_q = self._quote([cfg["spot"]])
+            spot = (spot_q.get(cfg["spot"]) or {}).get("last_price")
+            if not spot:
+                self.last_error = "no spot quote"
+                return None
+            today = datetime.now(IST).date()
+            opts = [o for o in self._instruments() if o["name"] == symbol and o["expiry"] >= today.isoformat()]
+            if not opts:
+                self.last_error = "no option instruments"
+                return None
+            exp = min(o["expiry"] for o in opts)
+            step = cfg["step"]
+            atm = round(spot / step) * step
+            near = [o for o in opts if o["expiry"] == exp and abs(o["strike"] - atm) <= step * self.STRIKES_EACH_SIDE]
+            q = self._quote(["NFO:" + o["sym"] for o in near])
+            exp_txt = datetime.strptime(exp, "%Y-%m-%d").strftime("%d-%b-%Y")
+            by_strike = {}
+            for o in near:
+                d = q.get("NFO:" + o["sym"]) or {}
+                oi = d.get("oi") or 0
+                key = (today, o["sym"])
+                if key not in self.oi_base and oi:
+                    self.oi_base[key] = oi          # first OI seen today = baseline for change
+                row = by_strike.setdefault(o["strike"], {"strikePrice": o["strike"], "expiryDate": exp_txt})
+                row[o["type"]] = {
+                    "openInterest": oi,
+                    "changeinOpenInterest": oi - self.oi_base.get(key, oi),
+                    "impliedVolatility": 0,
+                    "lastPrice": d.get("last_price") or 0,
+                    "totalTradedVolume": d.get("volume") or 0,
+                }
+            self.last_error = None
+            return {"records": {"underlyingValue": spot, "expiryDates": [exp_txt],
+                                "data": [by_strike[k] for k in sorted(by_strike)]}}
+        except Exception as e:
+            self.last_error = "kite: " + str(e)[:200]
+            return None
+
+
+kite_chain = KiteChain()
+
+# wall-shift memory for /api/walls
+walls_state = {}
 
 # ─── DATA CACHE ───
 SYMBOLS = {
@@ -263,15 +395,33 @@ def compute_max_pain(data):
     return max_pain_strike
 
 
+def _track_walls(sym, d):
+    """Remember when each wall last moved, and where it was before."""
+    now = datetime.now(IST).strftime("%H:%M")
+    st = walls_state.setdefault(sym, {"ce": None, "pe": None, "ce_prev": None, "pe_prev": None,
+                                      "ce_since": now, "pe_since": now, "day": datetime.now(IST).date()})
+    if st["day"] != datetime.now(IST).date():
+        st.update({"ce": None, "pe": None, "ce_prev": None, "pe_prev": None, "day": datetime.now(IST).date()})
+    for side in ("ce", "pe"):
+        w = d.get(side + "_wall")
+        if st[side] is None:
+            st[side], st[side + "_since"] = w, now
+        elif w != st[side]:
+            st[side + "_prev"], st[side], st[side + "_since"] = st[side], w, now
+
+
 def refresh_data():
     """Background thread: fetch and cache data every 3 min."""
     while True:
         for sym in SYMBOLS:
             try:
-                raw = nse.fetch_option_chain(sym)
+                src = "kite" if (sym in KiteChain.UNDERLYINGS and kite_chain.enabled()) else "nse"
+                raw = kite_chain.fetch(sym) if src == "kite" else nse.fetch_option_chain(sym)
                 if raw:
                     processed = process_chain(raw, sym)
                     if processed:
+                        processed["source"] = src
+                        _track_walls(sym, processed)
                         with cache_lock:
                             cache[sym]["data"] = processed
                             cache[sym]["timestamp"] = datetime.now(IST).strftime("%H:%M:%S")
@@ -281,7 +431,7 @@ def refresh_data():
                             cache[sym]["error"] = "Parse failed"
                 else:
                     with cache_lock:
-                        cache[sym]["error"] = "NSE returned empty"
+                        cache[sym]["error"] = (kite_chain.last_error or "Kite returned empty") if src == "kite" else "NSE returned empty"
             except Exception as e:
                 with cache_lock:
                     cache[sym]["error"] = str(e)
@@ -301,6 +451,30 @@ def api_data():
     with cache_lock:
         return jsonify(cache)
 
+
+
+@app.route("/api/walls")
+def api_walls():
+    """Compact walls for the TradingView overlay feed. ?symbol=NIFTY (default)."""
+    from flask import request
+    sym = request.args.get("symbol", "NIFTY").upper()
+    with cache_lock:
+        e = dict(cache.get(sym) or {})
+    d = e.get("data") or {}
+    st = walls_state.get(sym, {})
+    out = {
+        "symbol": sym, "time_ist": e.get("timestamp"), "error": e.get("error"),
+        "source": d.get("source"), "spot": d.get("spot"), "expiry": d.get("expiry"),
+        "ce_wall": d.get("ce_wall"), "ce_wall_oi": d.get("ce_wall_oi"),
+        "pe_wall": d.get("pe_wall"), "pe_wall_oi": d.get("pe_wall_oi"),
+        "max_pain": d.get("max_pain"), "pcr": d.get("pcr"), "signal": d.get("signal"),
+        "ce_prev": st.get("ce_prev"), "pe_prev": st.get("pe_prev"),
+        "ce_since": st.get("ce_since"), "pe_since": st.get("pe_since"),
+    }
+    resp = jsonify(out)
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.route("/oc_count")
