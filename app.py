@@ -28,7 +28,7 @@ app = Flask(__name__)
 # ─── CONFIG ───
 IST = timezone(timedelta(hours=5, minutes=30))
 REFRESH_SECONDS = 180  # NSE refreshes ~3 min
-STRIKES_AROUND_ATM = 10  # show 10 above + 10 below ATM
+STRIKES_AROUND_ATM = 20  # walls and table cover 20 strikes above + 20 below ATM (v2.1: was 10, which hid walls further out)
 
 # ─── NSE SESSION HANDLER ───
 class NSEFetcher:
@@ -427,6 +427,7 @@ def refresh_data():
                         with cache_lock:
                             cache[sym]["data"] = processed
                             cache[sym]["timestamp"] = datetime.now(IST).strftime("%H:%M:%S")
+                            cache[sym]["date"] = datetime.now(IST).strftime("%Y-%m-%d")
                             cache[sym]["error"] = None
                     else:
                         with cache_lock:
@@ -464,8 +465,11 @@ def api_walls():
         e = dict(cache.get(sym) or {})
     d = e.get("data") or {}
     st = walls_state.get(sym, {})
+    today = datetime.now(IST).strftime("%Y-%m-%d")
+    # stale = last good read is not from today, or the latest read failed (e.g. Kite login not done today)
+    stale = bool(e.get("error")) or e.get("date") != today
     out = {
-        "symbol": sym, "time_ist": e.get("timestamp"), "error": e.get("error"),
+        "symbol": sym, "time_ist": e.get("timestamp"), "date_ist": e.get("date"), "stale": stale, "error": e.get("error"),
         "source": d.get("source"), "spot": d.get("spot"), "expiry": d.get("expiry"),
         "ce_wall": d.get("ce_wall"), "ce_wall_oi": d.get("ce_wall_oi"),
         "pe_wall": d.get("pe_wall"), "pe_wall_oi": d.get("pe_wall_oi"),
